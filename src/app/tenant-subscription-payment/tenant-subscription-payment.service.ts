@@ -396,10 +396,10 @@ export class TenantSubscriptionPaymentService {
 		// ─── Renewal branch ──────────────────────────────────────────────
 		// Extend expiry by payment.subscription_days (which was stamped from
 		// the plan catalog's days_duration at upload time — price is the only
-		// grandfathered field, not duration). The tenant's snapshot fields
-		// (plan_amount, days, warning_days) are left untouched; only
-		// current_subscription_expiry moves. The active history row is
-		// updated in place. No new history row.
+		// grandfathered field, not duration). The tenant's `plan_amount` and
+		// `days` snapshot fields stay frozen; `expiry` moves; `warning_days`
+		// refreshes from the catalog (UX nudge, not a commercial term). The
+		// active history row is updated in place. No new history row.
 		if (payment.payment_category === 'renewal') {
 			if (!tenant.current_subscription_plan_uuid
 				|| tenant.current_subscription_plan_uuid !== payment.subscription_plan_uuid) {
