@@ -183,21 +183,24 @@ export class TenantSubscriptionPaymentService {
 			| undefined;
 		if (!plan) throw new BadRequestException('Subscription plan not found.');
 
-		const snapshotAmount = Number(tenant.current_subscription_plan_amount) || 0;
-		const snapshotDays = Number(tenant.current_subscription_days) || 0;
-		if (!(snapshotDays > 0)) {
+		// Grandfathered PRICE only — amount comes from the tenant snapshot.
+		// Days and labels come from the current plan catalog, so an admin tuning
+		// a plan's duration (e.g. 30 → 45 days) is honored for renewals.
+		const grandfatheredAmount = Number(tenant.current_subscription_plan_amount) || 0;
+		const catalogDays = Number(plan.days_duration) || 0;
+		if (!(catalogDays > 0)) {
 			throw new BadRequestException(
-				'Tenant snapshot has no recorded duration; cannot renew (contact platform).',
+				'Plan has no duration configured; cannot renew.',
 			);
 		}
 
 		const created = (await TenantSubscriptionPayment.query().insertAndFetch({
 			tenant_uuid: payload.tenant_uuid,
 			subscription_plan_uuid: plan.uuid,
-			subscription_plan_code: plan.code,   // label from catalog
-			subscription_plan_name: plan.name,   // label from catalog
-			subscription_days: snapshotDays,          // commercial from tenant
-			subscription_plan_amount: snapshotAmount, // commercial from tenant
+			subscription_plan_code: plan.code,           // label from catalog
+			subscription_plan_name: plan.name,           // label from catalog
+			subscription_days: catalogDays,              // from catalog (not tenant snapshot)
+			subscription_plan_amount: grandfatheredAmount, // from tenant snapshot (grandfathered)
 			amount_paid: payload.amount_paid,
 			payment_status: 'pending',
 			payment_category: 'renewal',
@@ -1045,11 +1048,12 @@ export class TenantSubscriptionPaymentService {
 				if (tenantRow.current_subscription_plan_uuid !== plan.uuid) {
 					throw new BadRequestException("PayPal renewal plan no longer matches tenant's current plan.");
 				}
+				// Price grandfathered from tenant; duration from catalog.
 				expected = Number(tenantRow.current_subscription_plan_amount || 0);
 				snapshotAmount = expected;
-				snapshotDays = Number(tenantRow.current_subscription_days) || 0;
+				snapshotDays = Number(plan.days_duration) || 0;
 				if (!(snapshotDays > 0)) {
-					throw new BadRequestException('Tenant snapshot has no recorded duration; cannot renew.');
+					throw new BadRequestException('Plan has no duration configured; cannot renew.');
 				}
 			} else {
 				expected = Number(plan.price || 0);
