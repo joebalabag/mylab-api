@@ -87,6 +87,18 @@ export class TenantSubscriptionPaymentService {
 			| undefined;
 		if (!plan) throw new BadRequestException('Subscription plan not found.');
 
+		// One pending payment at a time — admin must approve / reject / void
+		// the existing pending row before the tenant can submit another.
+		const pending = await TenantSubscriptionPayment.query().findOne({
+			tenant_uuid: payload.tenant_uuid,
+			payment_status: 'pending',
+		});
+		if (pending) {
+			throw new BadRequestException(
+				'You already have a pending payment awaiting review. Contact platform to void it before submitting another.',
+			);
+		}
+
 		const created = (await TenantSubscriptionPayment.query().insertAndFetch({
 			tenant_uuid: payload.tenant_uuid,
 			subscription_plan_uuid: plan.uuid,
@@ -175,6 +187,18 @@ export class TenantSubscriptionPaymentService {
 		if (existingScheduled) {
 			throw new BadRequestException(
 				'A scheduled subscription is already queued; renewals are disabled while that cycle is pending.',
+			);
+		}
+
+		// One pending payment at a time — admin must approve / reject / void
+		// the existing pending row before the tenant can submit another.
+		const existingPending = await TenantSubscriptionPayment.query().findOne({
+			tenant_uuid: payload.tenant_uuid,
+			payment_status: 'pending',
+		});
+		if (existingPending) {
+			throw new BadRequestException(
+				'You already have a pending payment awaiting review. Contact platform to void it before submitting another.',
 			);
 		}
 
@@ -866,6 +890,19 @@ export class TenantSubscriptionPaymentService {
 
 		const tenant = (await Tenant.query().findOne({ uuid: params.tenant_uuid })) as Tenant | undefined;
 		if (!tenant) throw new NotFoundException('Tenant not found.');
+
+		// One pending payment at a time — same gate as /upload and /renewal.
+		// Prevents a PayPal double-charge window when a receipt submission is
+		// already awaiting review.
+		const pending = await TenantSubscriptionPayment.query().findOne({
+			tenant_uuid: params.tenant_uuid,
+			payment_status: 'pending',
+		});
+		if (pending) {
+			throw new BadRequestException(
+				'You already have a pending payment awaiting review. Contact platform to void it before paying again.',
+			);
+		}
 
 		const category: 'renewal' | 'change' = params.category === 'renewal' ? 'renewal' : 'change';
 
