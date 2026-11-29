@@ -96,6 +96,7 @@ export class TenantSubscriptionPaymentService {
 			subscription_plan_amount: plan.price,
 			amount_paid: payload.amount_paid,
 			payment_status: 'pending',
+			payment_category: 'change',
 			payment_reference_number: payload.payment_reference_number ?? null,
 			payee_account_number: payload.payee_account_number ?? null,
 			payment_method: payload.payment_method ?? null,
@@ -116,6 +117,104 @@ export class TenantSubscriptionPaymentService {
 			warnings.push(this.noContactEmailWarning('submitted', created.tenant_uuid));
 		} else {
 			// Best-effort background send. Failure logs but doesn't affect the response.
+			void this.notifyPaymentSubmitted(created, plan, tenant).catch((err: any) => {
+				this.logger.error(
+					`payment-submitted email failed for payment=${created.uuid}: ${err?.message}`,
+					err?.stack,
+				);
+			});
+		}
+
+		return { payment: created, warnings };
+	}
+
+	/**
+	 * Persist a renewal payment. Unlike upload(), the commercial fields
+	 * (amount, days, warn-days) come from the tenant snapshot — not from the
+	 * current plan catalog — so a mid-cycle plan-price bump never silently
+	 * changes an existing tenant's renewal price. Only the plan labels
+	 * (code/name) follow the catalog.
+	 *
+	 * Validations:
+	 *  - Tenant must have a current plan.
+	 *  - Submitted plan uuid must match the tenant's current plan.
+	 *  - Tenant must have no scheduled cycle queued (frontend already blocks
+	 *    this; backend enforces it too so the two agree).
+	 */
+	async uploadRenewal(payload: {
+		tenant_uuid: string;
+		subscription_plan_uuid: string;
+		amount_paid: number;
+		payment_attachment_url?: string;
+		payment_reference_number?: string;
+		payee_account_number?: string;
+		payment_method?: string;
+		payment_method_name?: string;
+		payment_datetime?: string;
+		ai_extraction?: any;
+		created_by: string;
+	}): Promise<{ payment: TenantSubscriptionPayment; warnings: ApiWarning[] }> {
+		const tenant = (await Tenant.query().findOne({ uuid: payload.tenant_uuid })) as
+			| Tenant
+			| undefined;
+		if (!tenant) throw new NotFoundException('Tenant not found.');
+
+		if (!tenant.current_subscription_plan_uuid) {
+			throw new BadRequestException(
+				'Tenant has no current plan to renew. Submit a plan-change payment instead.',
+			);
+		}
+		if (tenant.current_subscription_plan_uuid !== payload.subscription_plan_uuid) {
+			throw new BadRequestException("Renewal payment must reference the tenant's current plan.");
+		}
+
+		const existingScheduled = await TenantSubscriptionHistory.query().findOne({
+			tenant_uuid: payload.tenant_uuid,
+			status: 'scheduled',
+		});
+		if (existingScheduled) {
+			throw new BadRequestException(
+				'A scheduled subscription is already queued; renewals are disabled while that cycle is pending.',
+			);
+		}
+
+		const plan = (await SubscriptionPlan.query().findOne({ uuid: payload.subscription_plan_uuid })) as
+			| SubscriptionPlan
+			| undefined;
+		if (!plan) throw new BadRequestException('Subscription plan not found.');
+
+		const snapshotAmount = Number(tenant.current_subscription_plan_amount) || 0;
+		const snapshotDays = Number(tenant.current_subscription_days) || 0;
+		if (!(snapshotDays > 0)) {
+			throw new BadRequestException(
+				'Tenant snapshot has no recorded duration; cannot renew (contact platform).',
+			);
+		}
+
+		const created = (await TenantSubscriptionPayment.query().insertAndFetch({
+			tenant_uuid: payload.tenant_uuid,
+			subscription_plan_uuid: plan.uuid,
+			subscription_plan_code: plan.code,   // label from catalog
+			subscription_plan_name: plan.name,   // label from catalog
+			subscription_days: snapshotDays,          // commercial from tenant
+			subscription_plan_amount: snapshotAmount, // commercial from tenant
+			amount_paid: payload.amount_paid,
+			payment_status: 'pending',
+			payment_category: 'renewal',
+			payment_reference_number: payload.payment_reference_number ?? null,
+			payee_account_number: payload.payee_account_number ?? null,
+			payment_method: payload.payment_method ?? null,
+			payment_method_name: payload.payment_method_name ?? null,
+			payment_datetime: payload.payment_datetime ?? null,
+			payment_attachment_file: payload.payment_attachment_url ?? null,
+			ai_extraction: payload.ai_extraction ?? null,
+			created_by: payload.created_by,
+		} as any)) as unknown as TenantSubscriptionPayment;
+
+		const warnings: ApiWarning[] = [];
+		if (!tenant.email_address) {
+			warnings.push(this.noContactEmailWarning('submitted', created.tenant_uuid));
+		} else {
 			void this.notifyPaymentSubmitted(created, plan, tenant).catch((err: any) => {
 				this.logger.error(
 					`payment-submitted email failed for payment=${created.uuid}: ${err?.message}`,
@@ -199,7 +298,7 @@ export class TenantSubscriptionPaymentService {
 		subscription_end?: string;
 	}): Promise<{
 		payment: TenantSubscriptionPayment;
-		activation_mode: 'immediate' | 'scheduled';
+		activation_mode: 'immediate' | 'scheduled' | 'renewed';
 		subscription_start: Date;
 		subscription_end: Date;
 		warnings: ApiWarning[];
@@ -239,7 +338,7 @@ export class TenantSubscriptionPaymentService {
 		},
 	): Promise<{
 		payment: TenantSubscriptionPayment;
-		activation_mode: 'immediate' | 'scheduled';
+		activation_mode: 'immediate' | 'scheduled' | 'renewed';
 		subscription_start: Date;
 		subscription_end: Date;
 		warnings: ApiWarning[];
@@ -265,6 +364,110 @@ export class TenantSubscriptionPaymentService {
 			: 0;
 
 		const hasOverride = !!(by.subscription_start || by.subscription_end);
+
+		// ─── Renewal branch ──────────────────────────────────────────────
+		// Grandfathered extension: keep the tenant's current plan amount/days
+		// (frozen on upload), extend expiry by payment.subscription_days (which
+		// was already copied from the tenant snapshot at upload time), and
+		// update the active history row in place. No new history row.
+		if (payment.payment_category === 'renewal') {
+			if (!tenant.current_subscription_plan_uuid
+				|| tenant.current_subscription_plan_uuid !== payment.subscription_plan_uuid) {
+				throw new BadRequestException('Current plan no longer matches the renewal payment.');
+			}
+			if (hasOverride) {
+				throw new BadRequestException('Renewal approvals do not accept start/end overrides.');
+			}
+
+			const extendDays = Number(payment.subscription_days);
+			const baseMs = (currentExpiry && currentExpiry.getTime() > now.getTime())
+				? currentExpiry.getTime()
+				: now.getTime();
+			const renewedEnd = new Date(baseMs);
+			renewedEnd.setDate(renewedEnd.getDate() + extendDays);
+
+			// Tenant: extend expiry only. Snapshot fields (plan_amount, days,
+			// warning_days) stay as-is to preserve the grandfathered deal.
+			await Tenant.query(trx).patch({
+				current_subscription_expiry: renewedEnd,
+			} as any).where({ uuid: payment.tenant_uuid });
+
+			// History row: prefer the currently-active row; fall back to the
+			// most recent ended row of the same plan; create a fresh active
+			// row only if neither exists (reactivating a tenant whose cycles
+			// were never recorded).
+			let effectiveStart: Date;
+			const active = (await TenantSubscriptionHistory.query(trx)
+				.findOne({ tenant_uuid: payment.tenant_uuid, status: 'active' })) as
+				| TenantSubscriptionHistory
+				| undefined;
+			if (active) {
+				effectiveStart = new Date(active.subscription_start as any);
+				await TenantSubscriptionHistory.query(trx).patch({
+					subscription_end: renewedEnd,
+					subscription_days: (Number(active.subscription_days) || 0) + extendDays,
+				} as any).where({ uuid: (active as any).uuid });
+			} else {
+				const lastEnded = (await TenantSubscriptionHistory.query(trx)
+					.where('tenant_uuid', payment.tenant_uuid)
+					.andWhere('subscription_plan_uuid', payment.subscription_plan_uuid)
+					.orderBy('subscription_end', 'desc')
+					.first()) as TenantSubscriptionHistory | undefined;
+				if (lastEnded) {
+					effectiveStart = new Date((lastEnded as any).subscription_start);
+					await TenantSubscriptionHistory.query(trx).patch({
+						status: 'active',
+						subscription_end: renewedEnd,
+						subscription_days: (Number((lastEnded as any).subscription_days) || 0) + extendDays,
+					} as any).where({ uuid: (lastEnded as any).uuid });
+				} else {
+					effectiveStart = now;
+					await TenantSubscriptionHistory.query(trx).insert({
+						tenant_uuid: payment.tenant_uuid,
+						subscription_plan_uuid: payment.subscription_plan_uuid,
+						subscription_plan_code: payment.subscription_plan_code,
+						subscription_plan_name: payment.subscription_plan_name,
+						subscription_start: now,
+						subscription_end: renewedEnd,
+						subscription_days: extendDays,
+						expiry_warning_days: Number(tenant.current_subscription_expiry_warning_days) || warning_days,
+						subscription_plan_amount: payment.subscription_plan_amount,
+						status: 'active',
+						activated_by_payment_uuid: payment.uuid,
+						created_by: by.approved_by_name,
+					} as any);
+				}
+			}
+
+			const renewedPayment = (await TenantSubscriptionPayment.query(trx).patchAndFetchById(payment.uuid, {
+				payment_status: 'approved',
+				payment_approved_by_uuid: by.approved_by_uuid,
+				payment_approved_by_name: by.approved_by_name,
+				payment_approved_datetime: new Date(),
+				updated_by: by.approved_by_name,
+			} as any)) as unknown as TenantSubscriptionPayment;
+
+			const renewedWarnings: ApiWarning[] = [];
+			if (!tenant.email_address) {
+				renewedWarnings.push(this.noContactEmailWarning('approved', tenant.uuid));
+			} else if (plan) {
+				void this.notifyPaymentApproved(renewedPayment, tenant, plan, 'renewed' as any, effectiveStart, renewedEnd, by.approved_by_name)
+					.catch((err: any) => {
+						this.logger.error(
+							`payment-approved email failed for payment=${renewedPayment.uuid}: ${err?.message}`,
+							err?.stack,
+						);
+					});
+			}
+
+			return {
+				payment: renewedPayment,
+				activation_mode: 'renewed',
+				subscription_start: effectiveStart,
+				subscription_end: renewedEnd,
+				warnings: renewedWarnings,
+			};
+		}
 
 		let activation_mode: 'immediate' | 'scheduled';
 		let start: Date;
@@ -648,6 +851,7 @@ export class TenantSubscriptionPaymentService {
 	async createPaypalOrder(params: {
 		tenant_uuid: string;
 		subscription_plan_uuid: string;
+		category?: 'renewal' | 'change';
 	}): Promise<{ order_id: string; amount: number; currency: string }> {
 		const cfg = readPaypalConfig();
 		assertPaypalConfigured(cfg);
@@ -660,9 +864,26 @@ export class TenantSubscriptionPaymentService {
 		const tenant = (await Tenant.query().findOne({ uuid: params.tenant_uuid })) as Tenant | undefined;
 		if (!tenant) throw new NotFoundException('Tenant not found.');
 
-		const amount = Number(plan.price || 0);
-		if (!(amount > 0)) {
-			throw new BadRequestException('This plan has no price; nothing to charge.');
+		const category: 'renewal' | 'change' = params.category === 'renewal' ? 'renewal' : 'change';
+
+		// Renewal: charge the grandfathered amount from the tenant snapshot.
+		// Change: charge the current catalog price.
+		let amount: number;
+		if (category === 'renewal') {
+			if (tenant.current_subscription_plan_uuid !== plan.uuid) {
+				throw new BadRequestException("Renewal must reference the tenant's current plan.");
+			}
+			amount = Number(tenant.current_subscription_plan_amount || 0);
+			if (!(amount > 0)) {
+				throw new BadRequestException(
+					'Tenant has no recorded plan amount; cannot renew via PayPal (contact platform).',
+				);
+			}
+		} else {
+			amount = Number(plan.price || 0);
+			if (!(amount > 0)) {
+				throw new BadRequestException('This plan has no price; nothing to charge.');
+			}
 		}
 		const currency = String(tenant.currency || 'PHP').toUpperCase();
 
@@ -672,12 +893,25 @@ export class TenantSubscriptionPaymentService {
 			referenceId: `${tenant.uuid.slice(0, 8)}-${plan.code}`,
 			description: `${tenant.display_name || 'MyLab'} — ${plan.name}`,
 			// The custom_id round-trips to the webhook so we can locate the
-			// tenant+plan even if the browser never calls capture. PayPal
-			// restricts this field to [A-Za-z0-9_-] up to 127 chars, so we
-			// concatenate the two UUIDs with '_' instead of using JSON.
-			customId: `${tenant.uuid}_${plan.uuid}`,
+			// tenant+plan+category even if the browser never calls capture.
+			// PayPal restricts this field to [A-Za-z0-9_-] up to 127 chars.
+			// Format: "<category>_<tenant_uuid>_<plan_uuid>" (3 parts).
+			// Legacy orders (pre-renewal) used "<tenant_uuid>_<plan_uuid>"
+			// (2 parts, no category) — the capture parser accepts both.
+			customId: `${category}_${tenant.uuid}_${plan.uuid}`,
 		});
 		return { order_id: order.id, amount, currency };
+	}
+
+	/**
+	 * Thin wrapper over createPaypalOrder for renewal checkouts. Category is
+	 * server-set so the caller can't mis-stamp it.
+	 */
+	async createPaypalRenewalOrder(params: {
+		tenant_uuid: string;
+		subscription_plan_uuid: string;
+	}): Promise<{ order_id: string; amount: number; currency: string }> {
+		return this.createPaypalOrder({ ...params, category: 'renewal' });
 	}
 
 	/**
@@ -693,7 +927,7 @@ export class TenantSubscriptionPaymentService {
 		invoked_by: string;
 	}): Promise<{
 		payment: TenantSubscriptionPayment;
-		activation_mode: 'immediate' | 'scheduled' | 'noop';
+		activation_mode: 'immediate' | 'scheduled' | 'renewed' | 'noop';
 		subscription_start?: Date;
 		subscription_end?: Date;
 		warnings: ApiWarning[];
@@ -733,7 +967,7 @@ export class TenantSubscriptionPaymentService {
 		invoked_by: string;
 	}): Promise<{
 		payment: TenantSubscriptionPayment;
-		activation_mode: 'immediate' | 'scheduled' | 'noop';
+		activation_mode: 'immediate' | 'scheduled' | 'renewed' | 'noop';
 		subscription_start?: Date;
 		subscription_end?: Date;
 		warnings: ApiWarning[];
@@ -758,9 +992,18 @@ export class TenantSubscriptionPaymentService {
 			'';
 		let embeddedTenant: string | undefined;
 		let embeddedPlan: string | undefined;
-		// UUIDs are 36 chars with hyphens; splitting on '_' gives exactly 2 parts.
+		let embeddedCategory: 'renewal' | 'change' = 'change';
+		// Custom_id format:
+		//   current:  "<category>_<tenant_uuid>_<plan_uuid>" (3 parts)
+		//   legacy:   "<tenant_uuid>_<plan_uuid>"            (2 parts, implicit 'change')
+		// UUIDs are 36 chars with hyphens. Category is 'renewal' | 'change'.
 		const parts = customRaw.split('_');
-		if (parts.length === 2 && parts[0].length === 36 && parts[1].length === 36) {
+		if (parts.length === 3 && (parts[0] === 'renewal' || parts[0] === 'change')
+			&& parts[1].length === 36 && parts[2].length === 36) {
+			embeddedCategory = parts[0] as 'renewal' | 'change';
+			embeddedTenant = parts[1];
+			embeddedPlan = parts[2];
+		} else if (parts.length === 2 && parts[0].length === 36 && parts[1].length === 36) {
 			embeddedTenant = parts[0];
 			embeddedPlan = parts[1];
 		}
@@ -790,12 +1033,32 @@ export class TenantSubscriptionPaymentService {
 				| undefined;
 			if (!plan) throw new BadRequestException('Subscription plan not found.');
 
-			// Guard against tampered custom_id: the PayPal-side amount must
-			// match the plan's price (currency too).
-			const expected = Number(plan.price || 0);
+			// Guard against tampered custom_id. For 'change', the captured amount
+			// must match the plan's current catalog price. For 'renewal', it
+			// must match the tenant's grandfathered amount.
+			let expected: number;
+			let snapshotDays: number;
+			let snapshotAmount: number;
+			if (embeddedCategory === 'renewal') {
+				const tenantRow = (await Tenant.query(trx).findOne({ uuid: tenant_uuid })) as Tenant | undefined;
+				if (!tenantRow) throw new NotFoundException('Tenant not found.');
+				if (tenantRow.current_subscription_plan_uuid !== plan.uuid) {
+					throw new BadRequestException("PayPal renewal plan no longer matches tenant's current plan.");
+				}
+				expected = Number(tenantRow.current_subscription_plan_amount || 0);
+				snapshotAmount = expected;
+				snapshotDays = Number(tenantRow.current_subscription_days) || 0;
+				if (!(snapshotDays > 0)) {
+					throw new BadRequestException('Tenant snapshot has no recorded duration; cannot renew.');
+				}
+			} else {
+				expected = Number(plan.price || 0);
+				snapshotAmount = expected;
+				snapshotDays = Number(plan.days_duration) || 0;
+			}
 			if (Math.abs(capturedAmount - expected) > 0.01) {
 				throw new BadRequestException(
-					`PayPal amount ${capturedAmount} ${capturedCurrency} does not match plan price ${expected}.`,
+					`PayPal amount ${capturedAmount} ${capturedCurrency} does not match expected ${expected}.`,
 				);
 			}
 
@@ -804,10 +1067,11 @@ export class TenantSubscriptionPaymentService {
 				subscription_plan_uuid: plan.uuid,
 				subscription_plan_code: plan.code,
 				subscription_plan_name: plan.name,
-				subscription_days: plan.days_duration,
-				subscription_plan_amount: plan.price,
+				subscription_days: snapshotDays,
+				subscription_plan_amount: snapshotAmount,
 				amount_paid: capturedAmount,
 				payment_status: 'pending',
+				payment_category: embeddedCategory,
 				payment_method: 'paypal',
 				payment_method_name: 'PayPal',
 				payment_reference_number: cap.id,
