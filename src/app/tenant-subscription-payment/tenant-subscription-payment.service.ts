@@ -999,9 +999,10 @@ export class TenantSubscriptionPaymentService {
 	 * the two upload endpoints) but is NOT re-checked here. This method runs
 	 * at capture time — by then PayPal has already moved money, so a late
 	 * reject would orphan the charge. The window where a tenant could race a
-	 * receipt submission in another tab AFTER order creation is minutes-wide;
-	 * if it happens, both pending rows will appear in the admin dashboard and
-	 * one can be voided. Acceptable trade-off.
+	 * receipt submission in another tab AFTER order creation is seconds (fast
+	 * checkout) to a few minutes (slow checkout); if it happens, both pending
+	 * rows will appear in the admin dashboard and one can be voided.
+	 * Acceptable trade-off.
 	 */
 	private async persistCapturedPaypalOrder(params: {
 		tenant_uuid: string;
