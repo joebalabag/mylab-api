@@ -141,17 +141,18 @@ export class TenantSubscriptionPaymentService {
 	}
 
 	/**
-	 * Persist a renewal payment. Unlike upload(), the commercial fields
-	 * (amount, days, warn-days) come from the tenant snapshot — not from the
-	 * current plan catalog — so a mid-cycle plan-price bump never silently
-	 * changes an existing tenant's renewal price. Only the plan labels
-	 * (code/name) follow the catalog.
+	 * Persist a renewal payment. PRICE is grandfathered from the tenant
+	 * snapshot (`current_subscription_plan_amount`) so a mid-cycle plan-price
+	 * bump can't silently change what a tenant pays. DURATION and WARN-DAYS
+	 * come from the current plan catalog, so an admin tuning those fields is
+	 * honored on the next renewal. Labels (code/name) follow the catalog.
 	 *
 	 * Validations:
 	 *  - Tenant must have a current plan.
 	 *  - Submitted plan uuid must match the tenant's current plan.
 	 *  - Tenant must have no scheduled cycle queued (frontend already blocks
 	 *    this; backend enforces it too so the two agree).
+	 *  - Tenant must have no other pending payment awaiting review.
 	 */
 	async uploadRenewal(payload: {
 		tenant_uuid: string;
@@ -393,10 +394,12 @@ export class TenantSubscriptionPaymentService {
 		const hasOverride = !!(by.subscription_start || by.subscription_end);
 
 		// ─── Renewal branch ──────────────────────────────────────────────
-		// Grandfathered extension: keep the tenant's current plan amount/days
-		// (frozen on upload), extend expiry by payment.subscription_days (which
-		// was already copied from the tenant snapshot at upload time), and
-		// update the active history row in place. No new history row.
+		// Extend expiry by payment.subscription_days (which was stamped from
+		// the plan catalog's days_duration at upload time — price is the only
+		// grandfathered field, not duration). The tenant's snapshot fields
+		// (plan_amount, days, warning_days) are left untouched; only
+		// current_subscription_expiry moves. The active history row is
+		// updated in place. No new history row.
 		if (payment.payment_category === 'renewal') {
 			if (!tenant.current_subscription_plan_uuid
 				|| tenant.current_subscription_plan_uuid !== payment.subscription_plan_uuid) {
@@ -413,16 +416,21 @@ export class TenantSubscriptionPaymentService {
 			const renewedEnd = new Date(baseMs);
 			renewedEnd.setDate(renewedEnd.getDate() + extendDays);
 
-			// Tenant: extend expiry only. Snapshot fields (plan_amount, days,
-			// warning_days) stay as-is to preserve the grandfathered deal.
+			// Tenant: extend expiry + refresh warn-days from the catalog.
+			// `current_subscription_plan_amount` stays frozen (grandfathered
+			// price). `current_subscription_days` also stays — "the cycle length
+			// the tenant originally agreed to" — but `warning_days` is a UX
+			// nudge, so we honor the admin's latest catalog value each renewal.
 			await Tenant.query(trx).patch({
 				current_subscription_expiry: renewedEnd,
+				current_subscription_expiry_warning_days: warning_days,
 			} as any).where({ uuid: payment.tenant_uuid });
 
-			// History row: prefer the currently-active row; fall back to the
-			// most recent ended row of the same plan; create a fresh active
-			// row only if neither exists (reactivating a tenant whose cycles
-			// were never recorded).
+			// History row: if an active row exists, extend it in place. If not
+			// (expired tenant re-activating), INSERT a fresh active row starting
+			// now. Rewriting an ended historical row would overwrite its real
+			// subscription_end and confuse the audit trail — especially if the
+			// tenant previously left and returned to the same plan.
 			let effectiveStart: Date;
 			const active = (await TenantSubscriptionHistory.query(trx)
 				.findOne({ tenant_uuid: payment.tenant_uuid, status: 'active' })) as
@@ -435,35 +443,21 @@ export class TenantSubscriptionPaymentService {
 					subscription_days: (Number(active.subscription_days) || 0) + extendDays,
 				} as any).where({ uuid: (active as any).uuid });
 			} else {
-				const lastEnded = (await TenantSubscriptionHistory.query(trx)
-					.where('tenant_uuid', payment.tenant_uuid)
-					.andWhere('subscription_plan_uuid', payment.subscription_plan_uuid)
-					.orderBy('subscription_end', 'desc')
-					.first()) as TenantSubscriptionHistory | undefined;
-				if (lastEnded) {
-					effectiveStart = new Date((lastEnded as any).subscription_start);
-					await TenantSubscriptionHistory.query(trx).patch({
-						status: 'active',
-						subscription_end: renewedEnd,
-						subscription_days: (Number((lastEnded as any).subscription_days) || 0) + extendDays,
-					} as any).where({ uuid: (lastEnded as any).uuid });
-				} else {
-					effectiveStart = now;
-					await TenantSubscriptionHistory.query(trx).insert({
-						tenant_uuid: payment.tenant_uuid,
-						subscription_plan_uuid: payment.subscription_plan_uuid,
-						subscription_plan_code: payment.subscription_plan_code,
-						subscription_plan_name: payment.subscription_plan_name,
-						subscription_start: now,
-						subscription_end: renewedEnd,
-						subscription_days: extendDays,
-						expiry_warning_days: Number(tenant.current_subscription_expiry_warning_days) || warning_days,
-						subscription_plan_amount: payment.subscription_plan_amount,
-						status: 'active',
-						activated_by_payment_uuid: payment.uuid,
-						created_by: by.approved_by_name,
-					} as any);
-				}
+				effectiveStart = now;
+				await TenantSubscriptionHistory.query(trx).insert({
+					tenant_uuid: payment.tenant_uuid,
+					subscription_plan_uuid: payment.subscription_plan_uuid,
+					subscription_plan_code: payment.subscription_plan_code,
+					subscription_plan_name: payment.subscription_plan_name,
+					subscription_start: now,
+					subscription_end: renewedEnd,
+					subscription_days: extendDays,
+					expiry_warning_days: warning_days,
+					subscription_plan_amount: payment.subscription_plan_amount,
+					status: 'active',
+					activated_by_payment_uuid: payment.uuid,
+					created_by: by.approved_by_name,
+				} as any);
 			}
 
 			const renewedPayment = (await TenantSubscriptionPayment.query(trx).patchAndFetchById(payment.uuid, {
@@ -478,7 +472,7 @@ export class TenantSubscriptionPaymentService {
 			if (!tenant.email_address) {
 				renewedWarnings.push(this.noContactEmailWarning('approved', tenant.uuid));
 			} else if (plan) {
-				void this.notifyPaymentApproved(renewedPayment, tenant, plan, 'renewed' as any, effectiveStart, renewedEnd, by.approved_by_name)
+				void this.notifyPaymentApproved(renewedPayment, tenant, plan, 'renewed', effectiveStart, renewedEnd, by.approved_by_name)
 					.catch((err: any) => {
 						this.logger.error(
 							`payment-approved email failed for payment=${renewedPayment.uuid}: ${err?.message}`,
@@ -748,7 +742,7 @@ export class TenantSubscriptionPaymentService {
 		payment: TenantSubscriptionPayment,
 		tenant: Tenant,
 		plan: SubscriptionPlan | undefined,
-		activation_mode: 'immediate' | 'scheduled',
+		activation_mode: 'immediate' | 'scheduled' | 'renewed',
 		start: Date,
 		end: Date,
 		approved_by_name: string,
@@ -998,8 +992,16 @@ export class TenantSubscriptionPaymentService {
 
 	/**
 	 * Turn a captured PayPal Order into a MyLab payment row + subscription
-	 * activation. Verifies amount matches the plan price (± 0.01) and dedupes
-	 * on paypal_capture_id.
+	 * activation. Verifies amount matches the expected price (plan.price for
+	 * change, tenant snapshot for renewal) and dedupes on paypal_capture_id.
+	 *
+	 * NOTE: the one-pending-at-a-time gate lives in `createPaypalOrder` (and
+	 * the two upload endpoints) but is NOT re-checked here. This method runs
+	 * at capture time — by then PayPal has already moved money, so a late
+	 * reject would orphan the charge. The window where a tenant could race a
+	 * receipt submission in another tab AFTER order creation is minutes-wide;
+	 * if it happens, both pending rows will appear in the admin dashboard and
+	 * one can be voided. Acceptable trade-off.
 	 */
 	private async persistCapturedPaypalOrder(params: {
 		tenant_uuid: string;
@@ -1021,11 +1023,10 @@ export class TenantSubscriptionPaymentService {
 		const capturedCurrency = String(cap.amount?.currency_code || '').toUpperCase();
 
 		// The custom_id we stamped in createOrder ties the capture back to a
-		// specific tenant+plan pair, so the webhook path (no bearer token, no
-		// caller-provided tenant) can still recover both. Format: "<tenant_uuid>_<plan_uuid>"
-		// — PayPal restricts custom_id to [A-Za-z0-9_-] so we can't use JSON.
-		// PayPal may echo it back on either the purchase_unit or the capture,
-		// so check both.
+		// specific category+tenant+plan triple, so the webhook path (no bearer
+		// token, no caller-provided tenant) can still recover all three. See
+		// the parser below for the exact format. PayPal may echo custom_id
+		// back on either the purchase_unit or the capture, so check both.
 		const customRaw =
 			params.captured?.purchase_units?.[0]?.custom_id ||
 			params.captured?.purchase_units?.[0]?.payments?.captures?.[0]?.custom_id ||

@@ -1,6 +1,8 @@
 <p style="font-size:16px;margin:0 0 12px">Hi <%= owner_name %>,</p>
 
-<% if (activation_mode === 'scheduled') { %>
+<% if (activation_mode === 'renewed') { %>
+<p style="margin:0 0 12px">Your renewal payment for <strong><%= store_name %></strong> has been <strong>approved</strong> — your subscription has been <strong>extended to <%= subscription_end %></strong>.</p>
+<% } else if (activation_mode === 'scheduled') { %>
 <p style="margin:0 0 12px">Your subscription payment for <strong><%= store_name %></strong> has been <strong>approved</strong>. Because your current plan is still active, the new plan is queued and will activate automatically on <strong><%= subscription_start %></strong>.</p>
 <% } else { %>
 <p style="margin:0 0 12px">Your subscription payment for <strong><%= store_name %></strong> has been <strong>approved</strong> — the plan is <strong>active now</strong>.</p>
@@ -16,7 +18,7 @@
 		<td style="padding:10px 16px;font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:600;border-top:1px solid #e2e8f0"><%= amount_paid %></td>
 	</tr>
 	<tr>
-		<td style="padding:10px 16px;color:#64748b;font-size:13px;border-top:1px solid #e2e8f0"><%= activation_mode === 'scheduled' ? 'Activates on' : 'Active since' %></td>
+		<td style="padding:10px 16px;color:#64748b;font-size:13px;border-top:1px solid #e2e8f0"><%= activation_mode === 'renewed' ? 'Cycle started' : activation_mode === 'scheduled' ? 'Activates on' : 'Active since' %></td>
 		<td style="padding:10px 16px;border-top:1px solid #e2e8f0"><%= subscription_start %></td>
 	</tr>
 	<tr>
