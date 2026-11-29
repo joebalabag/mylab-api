@@ -95,7 +95,7 @@ export class TenantSubscriptionPaymentController {
 	@SkipSubscriptionCheck()
 	@ApiOperation({
 		summary:
-			'Submit a subscription-payment record. JSON body — the receipt file was previously uploaded via POST /api/ai-extraction/receipt; pass its `payment_attachment_url` here along with the tenant-adjusted extraction fields and `amount_paid`.',
+			'Submit a subscription-payment record (plan change). JSON body — the receipt file was previously uploaded via POST /api/ai-extraction/receipt; pass its `payment_attachment_url` here along with the tenant-adjusted extraction fields and `amount_paid`. Server stamps `payment_category=change`.',
 	})
 	@ApiBody({ type: UploadSubscriptionPaymentDTO })
 	async upload(
@@ -127,6 +127,42 @@ export class TenantSubscriptionPaymentController {
 		}
 	}
 
+	@Post('/renewal')
+	@SkipSubscriptionCheck()
+	@ApiOperation({
+		summary:
+			'Submit a renewal payment — extends the current cycle on approval (no new history row). Server stamps `payment_category=renewal` and copies commercial fields (amount, days, warn-days) from the tenant snapshot, so a mid-cycle plan-price bump cannot change a tenant\'s renewal price.',
+	})
+	@ApiBody({ type: UploadSubscriptionPaymentDTO })
+	async renewal(
+		@Res() res: Response,
+		@Body() data: UploadSubscriptionPaymentDTO,
+		@CurrentUser() current: any
+	) {
+		try {
+			const tenant_uuid = resolveTenantScope(current, data.tenant_uuid);
+			if (!tenant_uuid) return ApiResponseHelper.sendBadRequest(res, 'tenant_uuid is required.');
+
+			const { payment, warnings } = await this.service.uploadRenewal({
+				tenant_uuid,
+				subscription_plan_uuid: data.subscription_plan_uuid,
+				amount_paid: data.amount_paid,
+				payment_attachment_url: data.payment_attachment_url,
+				payment_reference_number: data.payment_reference_number,
+				payee_account_number: data.payee_account_number,
+				payment_method: data.payment_method,
+				payment_method_name: data.payment_method_name,
+				payment_datetime: data.payment_datetime,
+				ai_extraction: data.ai_extraction,
+				created_by: current?.name || current?.username || 'system',
+			});
+
+			return ApiResponseHelper.sendResponse(res, payment, 'Renewal uploaded (pending approval).', 200, warnings);
+		} catch (error: any) {
+			return ApiResponseHelper.sendResponse(res, null, error?.message, error?.status ?? 500);
+		}
+	}
+
 	@Patch('/approve/:uuid')
 	@ApiOperation({
 		summary:
@@ -150,9 +186,11 @@ export class TenantSubscriptionPaymentController {
 				subscription_end: data.subscription_end,
 			});
 			const message =
-				output.activation_mode === 'immediate'
-					? 'Payment approved. Subscription activated.'
-					: `Payment approved. Subscription scheduled to activate on ${output.subscription_start.toISOString()}.`;
+				output.activation_mode === 'renewed'
+					? `Renewal approved. Subscription extended to ${output.subscription_end.toISOString()}.`
+					: output.activation_mode === 'immediate'
+						? 'Payment approved. Subscription activated.'
+						: `Payment approved. Subscription scheduled to activate on ${output.subscription_start.toISOString()}.`;
 			const { warnings, ...responseBody } = output;
 			return ApiResponseHelper.sendResponse(res, responseBody, message, 200, warnings);
 		} catch (error: any) {
@@ -164,7 +202,7 @@ export class TenantSubscriptionPaymentController {
 	@SkipSubscriptionCheck()
 	@ApiOperation({
 		summary:
-			'Create a PayPal Order for the tenant to pay a specific plan. Returns { order_id, amount, currency }. The frontend passes order_id to the PayPal Smart Button; onApprove then calls /paypal/capture-order.',
+			'Create a PayPal Order for a plan change. Returns { order_id, amount, currency }. The frontend passes order_id to the PayPal Smart Button; onApprove then calls /paypal/capture-order.',
 	})
 	@ApiBody({ type: CreatePaypalOrderDTO })
 	async paypalCreateOrder(
@@ -176,6 +214,31 @@ export class TenantSubscriptionPaymentController {
 			const tenant_uuid = resolveTenantScope(current, data.tenant_uuid);
 			if (!tenant_uuid) return ApiResponseHelper.sendBadRequest(res, 'tenant_uuid is required.');
 			const out = await this.service.createPaypalOrder({
+				tenant_uuid,
+				subscription_plan_uuid: data.subscription_plan_uuid,
+			});
+			return ApiResponseHelper.sendResponse(res, out);
+		} catch (error: any) {
+			return ApiResponseHelper.sendResponse(res, null, error?.message, error?.status ?? 500);
+		}
+	}
+
+	@Post('/paypal/renewal/create-order')
+	@SkipSubscriptionCheck()
+	@ApiOperation({
+		summary:
+			'Create a PayPal Order for a renewal. The charge amount is the tenant\'s grandfathered rate (current_subscription_plan_amount), NOT the plan catalog\'s current price. On capture, the resulting payment row is stamped payment_category=renewal and the activation flow extends the current cycle.',
+	})
+	@ApiBody({ type: CreatePaypalOrderDTO })
+	async paypalCreateRenewalOrder(
+		@Res() res: Response,
+		@Body() data: CreatePaypalOrderDTO,
+		@CurrentUser() current: any,
+	) {
+		try {
+			const tenant_uuid = resolveTenantScope(current, data.tenant_uuid);
+			if (!tenant_uuid) return ApiResponseHelper.sendBadRequest(res, 'tenant_uuid is required.');
+			const out = await this.service.createPaypalRenewalOrder({
 				tenant_uuid,
 				subscription_plan_uuid: data.subscription_plan_uuid,
 			});
@@ -206,11 +269,13 @@ export class TenantSubscriptionPaymentController {
 				invoked_by: current?.name || current?.username || 'user',
 			});
 			const message =
-				out.activation_mode === 'immediate'
-					? 'Payment captured. Subscription activated.'
-					: out.activation_mode === 'scheduled'
-						? `Payment captured. Subscription scheduled to activate on ${out.subscription_start?.toISOString()}.`
-						: 'Payment captured (already processed).';
+				out.activation_mode === 'renewed'
+					? `Payment captured. Subscription extended to ${out.subscription_end?.toISOString()}.`
+					: out.activation_mode === 'immediate'
+						? 'Payment captured. Subscription activated.'
+						: out.activation_mode === 'scheduled'
+							? `Payment captured. Subscription scheduled to activate on ${out.subscription_start?.toISOString()}.`
+							: 'Payment captured (already processed).';
 			const { warnings, ...responseBody } = out;
 			return ApiResponseHelper.sendResponse(res, responseBody, message, 200, warnings);
 		} catch (error: any) {

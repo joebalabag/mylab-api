@@ -1,6 +1,7 @@
 import { Model } from 'objection';
 
 export type PaymentStatus = 'pending' | 'approved' | 'rejected' | 'voided';
+export type PaymentCategory = 'renewal' | 'change';
 
 export class TenantSubscriptionPayment extends Model {
 	static tableName = 'tenant_subscription_payments';
@@ -17,6 +18,7 @@ export class TenantSubscriptionPayment extends Model {
 	amount_paid?: number | null;
 
 	payment_status!: PaymentStatus;
+	payment_category!: PaymentCategory;
 
 	payment_reference_number?: string | null;
 	payee_account_number?: string | null;
