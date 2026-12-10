@@ -7,6 +7,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { existsSync } from 'fs';
 import { basename, join } from 'path';
+import { randomUUID } from 'node:crypto';
 import { transaction as objectionTransaction, Transaction as KnexTrx } from 'objection';
 
 import { applyPagination, PagedResult } from '@/common/helpers/pagination.helper';
@@ -252,6 +253,300 @@ export class TenantSubscriptionPaymentService {
 		}
 
 		return { payment: created, warnings };
+	}
+
+	/**
+	 * Record a single off-platform payment that renews subscriptions for 1..50
+	 * tenants in one atomic transaction. Each tenant renews its OWN current
+	 * plan at its OWN grandfathered price.
+	 *
+	 * Per allocation:
+	 *   - With `subscription_end`: full renewal — extends tenant expiry to the
+	 *     override date and writes a history row (reuses applyApprovedPayment's
+	 *     renewal branch with the A4 end-date override).
+	 *   - Without `subscription_end`: bookkeeping-only — payment row is marked
+	 *     approved, but tenant expiry and history are untouched. Used when the
+	 *     admin just wants to log a payment without changing the cycle.
+	 *
+	 * All-or-nothing: any failure rolls back the whole group. Emails are
+	 * suppressed during the transaction and fired best-effort after commit.
+	 */
+	async recordGroup(payload: {
+		tenant_uuids: string[];
+		allocations: Array<{
+			tenant_uuid: string;
+			amount_paid: number;
+			subscription_end?: string;
+		}>;
+		total_amount_paid: number;
+		payment_attachment_url?: string;
+		payment_reference_number?: string;
+		payee_account_number?: string;
+		payment_method?: string;
+		payment_method_name?: string;
+		payment_datetime?: string;
+		ai_extraction?: any;
+		admin_uuid: string;
+		admin_name: string;
+	}): Promise<{
+		payment_group_uuid: string;
+		results: Array<{
+			tenant_uuid: string;
+			payment: TenantSubscriptionPayment;
+			activation_mode: 'renewed' | 'logged';
+			subscription_start: Date;
+			subscription_end: Date;
+		}>;
+		warnings: ApiWarning[];
+	}> {
+		// --- Pre-transaction validation (fast fails, no DB writes) ----------
+		const n = payload.tenant_uuids.length;
+		if (n < 1 || n > 50) {
+			throw new BadRequestException({
+				message: 'tenant_uuids length must be between 1 and 50.',
+				reason: 'group_too_large',
+				blocking_tenant_uuid: null,
+			});
+		}
+		const uniqueTenants = new Set(payload.tenant_uuids);
+		if (uniqueTenants.size !== n) {
+			throw new BadRequestException({
+				message: 'tenant_uuids contains duplicates.',
+				reason: 'tenant_duplicate',
+				blocking_tenant_uuid: null,
+			});
+		}
+		if (payload.allocations.length !== n) {
+			throw new BadRequestException({
+				message: 'allocations must include exactly one entry per tenant.',
+				reason: 'allocation_mismatch',
+				blocking_tenant_uuid: null,
+			});
+		}
+		const allocByTenant = new Map<string, (typeof payload.allocations)[number]>();
+		for (const alloc of payload.allocations) {
+			if (!uniqueTenants.has(alloc.tenant_uuid)) {
+				throw new BadRequestException({
+					message: `Allocation references tenant_uuid=${alloc.tenant_uuid} that is not in tenant_uuids.`,
+					reason: 'allocation_mismatch',
+					blocking_tenant_uuid: alloc.tenant_uuid,
+				});
+			}
+			if (allocByTenant.has(alloc.tenant_uuid)) {
+				throw new BadRequestException({
+					message: `Allocation for tenant_uuid=${alloc.tenant_uuid} appears more than once.`,
+					reason: 'allocation_mismatch',
+					blocking_tenant_uuid: alloc.tenant_uuid,
+				});
+			}
+			allocByTenant.set(alloc.tenant_uuid, alloc);
+		}
+		const sumCents = payload.allocations.reduce(
+			(acc, a) => acc + Math.round(Number(a.amount_paid) * 100), 0,
+		);
+		const totalCents = Math.round(Number(payload.total_amount_paid) * 100);
+		if (Math.abs(sumCents - totalCents) > 1) {
+			throw new BadRequestException({
+				message: `Allocations sum (${(sumCents / 100).toFixed(2)}) does not equal total_amount_paid (${(totalCents / 100).toFixed(2)}).`,
+				reason: 'allocation_mismatch',
+				blocking_tenant_uuid: null,
+			});
+		}
+
+		// --- Transactional work ---------------------------------------------
+		const emailJobs: Array<() => Promise<void>> = [];
+		const warnings: ApiWarning[] = [];
+
+		const outcome = await objectionTransaction(TenantSubscriptionPayment.knex(), async (trx) => {
+			const tenants = await Tenant.query(trx).whereIn('uuid', payload.tenant_uuids);
+			if (tenants.length !== n) {
+				const found = new Set(tenants.map((t: any) => t.uuid));
+				const missing = payload.tenant_uuids.find((u) => !found.has(u));
+				throw new BadRequestException({
+					message: `Tenant not found: ${missing}.`,
+					reason: 'tenant_not_found',
+					blocking_tenant_uuid: missing || null,
+				});
+			}
+			const inactive = tenants.find((t: any) => t.status && t.status !== 'active');
+			if (inactive) {
+				throw new BadRequestException({
+					message: `Tenant ${inactive.uuid} is not active (status=${inactive.status}).`,
+					reason: 'tenant_not_found',
+					blocking_tenant_uuid: inactive.uuid,
+				});
+			}
+			const noPlan = tenants.find((t: any) => !t.current_subscription_plan_uuid);
+			if (noPlan) {
+				throw new BadRequestException({
+					message: `Tenant ${noPlan.uuid} has no current subscription plan to renew.`,
+					reason: 'tenant_no_current_plan',
+					blocking_tenant_uuid: noPlan.uuid,
+				});
+			}
+
+			// Resolve each tenant's plan — all in one query.
+			const planUuids = Array.from(new Set(tenants.map((t: any) => t.current_subscription_plan_uuid as string)));
+			const plans = await SubscriptionPlan.query(trx).whereIn('uuid', planUuids);
+			const planByUuid = new Map<string, SubscriptionPlan>();
+			for (const p of plans) planByUuid.set((p as any).uuid, p as SubscriptionPlan);
+
+			for (const t of tenants as Tenant[]) {
+				const p = planByUuid.get(t.current_subscription_plan_uuid as string);
+				if (!p || p.status !== 'active' || !(Number((p as any).days_duration) > 0)) {
+					throw new BadRequestException({
+						message: `Tenant ${t.uuid}'s current plan is not active or has no duration.`,
+						reason: 'plan_not_active',
+						blocking_tenant_uuid: t.uuid,
+					});
+				}
+			}
+
+			const pendings = await TenantSubscriptionPayment.query(trx)
+				.whereIn('tenant_uuid', payload.tenant_uuids)
+				.andWhere('payment_status', 'pending');
+			if (pendings.length) {
+				const blocker = pendings[0] as any;
+				throw new BadRequestException({
+					message: `Tenant ${blocker.tenant_uuid} already has a pending payment awaiting review.`,
+					reason: 'pending_payment_exists',
+					blocking_tenant_uuid: blocker.tenant_uuid,
+				});
+			}
+
+			const group_uuid = randomUUID();
+			const results: Array<{
+				tenant_uuid: string;
+				payment: TenantSubscriptionPayment;
+				activation_mode: 'renewed' | 'logged';
+				subscription_start: Date;
+				subscription_end: Date;
+			}> = [];
+
+			for (const tenant_uuid of payload.tenant_uuids) {
+				const alloc = allocByTenant.get(tenant_uuid)!;
+				const tenant = tenants.find((t: any) => t.uuid === tenant_uuid) as Tenant;
+				const plan = planByUuid.get(tenant.current_subscription_plan_uuid as string) as SubscriptionPlan;
+
+				const grandfathered = Number((tenant as any).current_subscription_plan_amount) || 0;
+
+				const row = (await TenantSubscriptionPayment.query(trx).insertAndFetch({
+					tenant_uuid,
+					subscription_plan_uuid: plan.uuid,
+					subscription_plan_code: plan.code,
+					subscription_plan_name: plan.name,
+					subscription_days: plan.days_duration,
+					subscription_plan_amount: grandfathered,
+					amount_paid: alloc.amount_paid,
+					payment_status: 'pending',
+					payment_category: 'renewal',
+					payment_reference_number: payload.payment_reference_number ?? null,
+					payee_account_number: payload.payee_account_number ?? null,
+					payment_method: payload.payment_method ?? null,
+					payment_method_name: payload.payment_method_name ?? null,
+					payment_datetime: payload.payment_datetime ?? null,
+					payment_attachment_file: payload.payment_attachment_url ?? null,
+					ai_extraction: payload.ai_extraction ?? null,
+					payment_group_uuid: group_uuid,
+					created_by: payload.admin_name,
+				} as any)) as unknown as TenantSubscriptionPayment;
+
+				if (alloc.subscription_end) {
+					// Full renewal via applyApprovedPayment with A4 end-date override.
+					let activation;
+					try {
+						activation = await this.applyApprovedPayment(trx, row, {
+							approved_by_uuid: payload.admin_uuid,
+							approved_by_name: payload.admin_name,
+							subscription_end: alloc.subscription_end,
+							suppress_email: true,
+						});
+					} catch (err: any) {
+						const msg = String(err?.message || '');
+						let reason: string = 'plan_blocked';
+						if (/must be after/i.test(msg)) reason = 'override_invalid';
+						throw new BadRequestException({
+							message: `Could not activate payment for tenant ${tenant_uuid}: ${msg}`,
+							reason,
+							blocking_tenant_uuid: tenant_uuid,
+						});
+					}
+
+					results.push({
+						tenant_uuid,
+						payment: activation.payment,
+						activation_mode: 'renewed',
+						subscription_start: activation.subscription_start,
+						subscription_end: activation.subscription_end,
+					});
+					for (const w of activation.warnings) warnings.push(w);
+
+					if (tenant.email_address) {
+						const cachedTenant = tenant;
+						const cachedPlan = plan;
+						const cachedPayment = activation.payment;
+						const cachedStart = activation.subscription_start;
+						const cachedEnd = activation.subscription_end;
+						const cachedAdmin = payload.admin_name;
+						emailJobs.push(async () => {
+							await this.notifyPaymentApproved(
+								cachedPayment, cachedTenant, cachedPlan,
+								'renewed', cachedStart, cachedEnd, cachedAdmin,
+							);
+						});
+					}
+				} else {
+					// Bookkeeping-only — approve the row in place, no activation.
+					const approvedPayment = (await TenantSubscriptionPayment.query(trx).patchAndFetchById(row.uuid, {
+						payment_status: 'approved',
+						payment_approved_by_uuid: payload.admin_uuid,
+						payment_approved_by_name: payload.admin_name,
+						payment_approved_datetime: new Date(),
+						updated_by: payload.admin_name,
+					} as any)) as unknown as TenantSubscriptionPayment;
+
+					const now = new Date();
+					const curExpiry = tenant.current_subscription_expiry
+						? new Date(String(tenant.current_subscription_expiry).replace(' ', 'T'))
+						: null;
+					const baseMs = (curExpiry && curExpiry.getTime() > now.getTime())
+						? curExpiry.getTime() : now.getTime();
+					const implicitStart = new Date(baseMs);
+					const implicitEnd = new Date(baseMs);
+					implicitEnd.setDate(implicitEnd.getDate() + Number(plan.days_duration));
+
+					results.push({
+						tenant_uuid,
+						payment: approvedPayment,
+						activation_mode: 'logged',
+						subscription_start: implicitStart,
+						subscription_end: implicitEnd,
+					});
+
+					if (!tenant.email_address) {
+						warnings.push(this.noContactEmailWarning('approved', tenant.uuid));
+					}
+				}
+			}
+
+			return { group_uuid, results };
+		});
+
+		// --- Post-commit email fan-out (best-effort) -------------------------
+		for (const job of emailJobs) {
+			job().catch((err: any) => {
+				this.logger.error(
+					`record-group: approval email failed: ${err?.message}`,
+					err?.stack,
+				);
+			});
+		}
+
+		return {
+			payment_group_uuid: outcome.group_uuid,
+			results: outcome.results,
+			warnings,
+		};
 	}
 
 	private async notifyPaymentSubmitted(
