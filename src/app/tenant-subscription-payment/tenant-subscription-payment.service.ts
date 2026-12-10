@@ -372,7 +372,7 @@ export class TenantSubscriptionPaymentService {
 			if (inactive) {
 				throw new BadRequestException({
 					message: `Tenant ${inactive.uuid} is not active (status=${inactive.status}).`,
-					reason: 'tenant_not_found',
+					reason: 'tenant_not_active',
 					blocking_tenant_uuid: inactive.uuid,
 				});
 			}
@@ -390,6 +390,9 @@ export class TenantSubscriptionPaymentService {
 			const plans = await SubscriptionPlan.query(trx).whereIn('uuid', planUuids);
 			const planByUuid = new Map<string, SubscriptionPlan>();
 			for (const p of plans) planByUuid.set((p as any).uuid, p as SubscriptionPlan);
+
+			const tenantByUuid = new Map<string, Tenant>();
+			for (const t of tenants as Tenant[]) tenantByUuid.set((t as any).uuid, t);
 
 			for (const t of tenants as Tenant[]) {
 				const p = planByUuid.get(t.current_subscription_plan_uuid as string);
@@ -425,7 +428,7 @@ export class TenantSubscriptionPaymentService {
 
 			for (const tenant_uuid of payload.tenant_uuids) {
 				const alloc = allocByTenant.get(tenant_uuid)!;
-				const tenant = tenants.find((t: any) => t.uuid === tenant_uuid) as Tenant;
+				const tenant = tenantByUuid.get(tenant_uuid) as Tenant;
 				const plan = planByUuid.get(tenant.current_subscription_plan_uuid as string) as SubscriptionPlan;
 
 				const grandfathered = Number((tenant as any).current_subscription_plan_amount) || 0;
@@ -462,11 +465,11 @@ export class TenantSubscriptionPaymentService {
 							suppress_email: true,
 						});
 					} catch (err: any) {
-						const msg = String(err?.message || '');
+						const innerMsg = String(err?.response?.message || err?.message || '');
 						let reason: string = 'plan_blocked';
-						if (/must be after/i.test(msg)) reason = 'override_invalid';
+						if (/must be after/i.test(innerMsg)) reason = 'override_invalid';
 						throw new BadRequestException({
-							message: `Could not activate payment for tenant ${tenant_uuid}: ${msg}`,
+							message: `Could not activate payment for tenant ${tenant_uuid}: ${innerMsg}`,
 							reason,
 							blocking_tenant_uuid: tenant_uuid,
 						});
