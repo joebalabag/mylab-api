@@ -45,6 +45,8 @@ export class TenantSubscriptionPayment extends Model {
 	paypal_order_id?: string | null;
 	paypal_capture_id?: string | null;
 
+	payment_group_uuid?: string | null;
+
 	ai_extraction?: any;
 
 	created_by?: string;
