@@ -363,6 +363,7 @@ export class TenantSubscriptionPaymentService {
 			approved_by_name: string;
 			subscription_start?: string;
 			subscription_end?: string;
+			suppress_email?: boolean;
 		},
 	): Promise<{
 		payment: TenantSubscriptionPayment;
@@ -405,16 +406,31 @@ export class TenantSubscriptionPaymentService {
 				|| tenant.current_subscription_plan_uuid !== payment.subscription_plan_uuid) {
 				throw new BadRequestException('Current plan no longer matches the renewal payment.');
 			}
-			if (hasOverride) {
-				throw new BadRequestException('Renewal approvals do not accept start/end overrides.');
+			// Renewals accept an end-date override but not a start-date override.
+			// The start is implicit (max(now, current_expiry)); the end can be
+			// nudged by an admin to align cycles across multiple tenants.
+			if (by.subscription_start) {
+				throw new BadRequestException('Renewal approvals do not accept subscription_start overrides.');
 			}
 
 			const extendDays = Number(payment.subscription_days);
 			const baseMs = (currentExpiry && currentExpiry.getTime() > now.getTime())
 				? currentExpiry.getTime()
 				: now.getTime();
-			const renewedEnd = new Date(baseMs);
-			renewedEnd.setDate(renewedEnd.getDate() + extendDays);
+			let renewedEnd: Date;
+			if (by.subscription_end) {
+				// Admin override: use the specified end date directly. Must be
+				// strictly after the implicit start (today or current expiry).
+				renewedEnd = new Date(by.subscription_end);
+				if (!(renewedEnd.getTime() > baseMs)) {
+					throw new BadRequestException(
+						'Renewal subscription_end override must be after the current expiry (or today if already expired).',
+					);
+				}
+			} else {
+				renewedEnd = new Date(baseMs);
+				renewedEnd.setDate(renewedEnd.getDate() + extendDays);
+			}
 
 			// Tenant: extend expiry + refresh warn-days from the catalog.
 			// `current_subscription_plan_amount` stays frozen (grandfathered
@@ -438,9 +454,19 @@ export class TenantSubscriptionPaymentService {
 				| undefined;
 			if (active) {
 				effectiveStart = new Date(active.subscription_start as any);
+				// When admin overrides the end date, the real added days may differ
+				// from plan.days_duration. Compute the actual delta from the previous
+				// subscription_end to the new one.
+				const prevEndMs = active.subscription_end
+					? new Date(active.subscription_end as any).getTime()
+					: baseMs;
+				const actualAdded = Math.max(
+					0,
+					Math.round((renewedEnd.getTime() - prevEndMs) / 86_400_000),
+				);
 				await TenantSubscriptionHistory.query(trx).patch({
 					subscription_end: renewedEnd,
-					subscription_days: (Number(active.subscription_days) || 0) + extendDays,
+					subscription_days: (Number(active.subscription_days) || 0) + actualAdded,
 				} as any).where({ uuid: (active as any).uuid });
 			} else {
 				effectiveStart = now;
@@ -451,7 +477,10 @@ export class TenantSubscriptionPaymentService {
 					subscription_plan_name: payment.subscription_plan_name,
 					subscription_start: now,
 					subscription_end: renewedEnd,
-					subscription_days: extendDays,
+					subscription_days: Math.max(
+						0,
+						Math.round((renewedEnd.getTime() - now.getTime()) / 86_400_000),
+					),
 					expiry_warning_days: warning_days,
 					subscription_plan_amount: payment.subscription_plan_amount,
 					status: 'active',
@@ -471,7 +500,7 @@ export class TenantSubscriptionPaymentService {
 			const renewedWarnings: ApiWarning[] = [];
 			if (!tenant.email_address) {
 				renewedWarnings.push(this.noContactEmailWarning('approved', tenant.uuid));
-			} else if (plan) {
+			} else if (plan && !by.suppress_email) {
 				void this.notifyPaymentApproved(renewedPayment, tenant, plan, 'renewed', effectiveStart, renewedEnd, by.approved_by_name)
 					.catch((err: any) => {
 						this.logger.error(
@@ -632,7 +661,7 @@ export class TenantSubscriptionPaymentService {
 		const warnings: ApiWarning[] = [];
 		if (!tenant.email_address) {
 			warnings.push(this.noContactEmailWarning('approved', tenant.uuid));
-		} else {
+		} else if (!by.suppress_email) {
 			void this.notifyPaymentApproved(updatedPayment, tenant, plan, activation_mode, start, end, by.approved_by_name)
 				.catch((err: any) => {
 					this.logger.error(
