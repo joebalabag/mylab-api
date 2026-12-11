@@ -23,6 +23,7 @@ import {
 	ApproveSubscriptionPaymentDTO,
 	CapturePaypalOrderDTO,
 	CreatePaypalOrderDTO,
+	RecordGroupPaymentDTO,
 	RejectSubscriptionPaymentDTO,
 	SubscriptionPaymentDashboardQueryDTO,
 	UploadSubscriptionPaymentDTO,
@@ -159,6 +160,61 @@ export class TenantSubscriptionPaymentController {
 
 			return ApiResponseHelper.sendResponse(res, payment, 'Renewal uploaded (pending approval).', 200, warnings);
 		} catch (error: any) {
+			return ApiResponseHelper.sendResponse(res, null, error?.message, error?.status ?? 500);
+		}
+	}
+
+	@Post('/record-group')
+	@ApiOperation({
+		summary:
+			'Super-admin only. Record one off-platform payment that renews subscriptions for 1..50 tenants in one atomic transaction. Each tenant renews its own current plan at its own grandfathered price. Per-allocation subscription_end override extends the cycle; omitting it logs the payment without changing the tenant\'s expiry. All-or-nothing — on failure the response carries `blocking_tenant_uuid` + `reason` so the UI can highlight the offending row.',
+	})
+	@ApiBody({ type: RecordGroupPaymentDTO })
+	async recordGroup(
+		@Res() res: Response,
+		@Body() data: RecordGroupPaymentDTO,
+		@CurrentUser() current: any,
+	) {
+		try {
+			requireAdmin(current);
+			const output = await this.service.recordGroup({
+				tenant_uuids: data.tenant_uuids,
+				allocations: data.allocations.map((a) => ({
+					tenant_uuid: a.tenant_uuid,
+					amount_paid: Number(a.amount_paid),
+					subscription_end: a.subscription_end,
+				})),
+				total_amount_paid: Number(data.total_amount_paid),
+				payment_attachment_url: data.payment_attachment_url,
+				payment_reference_number: data.payment_reference_number,
+				payee_account_number: data.payee_account_number,
+				payment_method: data.payment_method,
+				payment_method_name: data.payment_method_name,
+				payment_datetime: data.payment_datetime,
+				ai_extraction: data.ai_extraction,
+				admin_uuid: current.uuid,
+				admin_name: current?.name || current?.username || 'admin',
+			});
+			const n = output.results.length;
+			const message =
+				n === 1
+					? 'Payment recorded.'
+					: `Payment recorded for ${n} tenants.`;
+			return ApiResponseHelper.sendResponse(res, output, message, 200, output.warnings);
+		} catch (error: any) {
+			// If the exception body carries structured context (from recordGroup),
+			// surface blocking_tenant_uuid + reason at the top level of the
+			// response so the UI can highlight the right row.
+			const body = error?.response && typeof error.response === 'object' ? error.response : null;
+			if (body && (body.blocking_tenant_uuid !== undefined || body.reason !== undefined)) {
+				return res.status(400).json({
+					response: null,
+					message: body.message || error?.message || 'Cannot record group payment',
+					status: 400,
+					blocking_tenant_uuid: body.blocking_tenant_uuid ?? null,
+					reason: body.reason ?? null,
+				});
+			}
 			return ApiResponseHelper.sendResponse(res, null, error?.message, error?.status ?? 500);
 		}
 	}
