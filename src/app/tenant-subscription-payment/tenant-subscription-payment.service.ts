@@ -294,8 +294,10 @@ export class TenantSubscriptionPaymentService {
 			tenant_uuid: string;
 			payment: TenantSubscriptionPayment;
 			activation_mode: 'renewed' | 'logged';
-			subscription_start: Date;
-			subscription_end: Date;
+			// Non-null only when `activation_mode === 'renewed'`. For `logged`
+			// rows the tenant's cycle was not touched, so no start/end exists.
+			subscription_start: Date | null;
+			subscription_end: Date | null;
 		}>;
 		warnings: ApiWarning[];
 	}> {
@@ -422,8 +424,8 @@ export class TenantSubscriptionPaymentService {
 				tenant_uuid: string;
 				payment: TenantSubscriptionPayment;
 				activation_mode: 'renewed' | 'logged';
-				subscription_start: Date;
-				subscription_end: Date;
+				subscription_start: Date | null;
+				subscription_end: Date | null;
 			}> = [];
 
 			for (const tenant_uuid of payload.tenant_uuids) {
@@ -500,6 +502,8 @@ export class TenantSubscriptionPaymentService {
 					}
 				} else {
 					// Bookkeeping-only — approve the row in place, no activation.
+					// Tenant's expiry and history are intentionally untouched, so
+					// subscription_start/end are returned as null (no cycle was set).
 					const approvedPayment = (await TenantSubscriptionPayment.query(trx).patchAndFetchById(row.uuid, {
 						payment_status: 'approved',
 						payment_approved_by_uuid: payload.admin_uuid,
@@ -508,27 +512,13 @@ export class TenantSubscriptionPaymentService {
 						updated_by: payload.admin_name,
 					} as any)) as unknown as TenantSubscriptionPayment;
 
-					const now = new Date();
-					const curExpiry = tenant.current_subscription_expiry
-						? new Date(String(tenant.current_subscription_expiry).replace(' ', 'T'))
-						: null;
-					const baseMs = (curExpiry && curExpiry.getTime() > now.getTime())
-						? curExpiry.getTime() : now.getTime();
-					const implicitStart = new Date(baseMs);
-					const implicitEnd = new Date(baseMs);
-					implicitEnd.setDate(implicitEnd.getDate() + Number(plan.days_duration));
-
 					results.push({
 						tenant_uuid,
 						payment: approvedPayment,
 						activation_mode: 'logged',
-						subscription_start: implicitStart,
-						subscription_end: implicitEnd,
+						subscription_start: null,
+						subscription_end: null,
 					});
-
-					if (!tenant.email_address) {
-						warnings.push(this.noContactEmailWarning('approved', tenant.uuid));
-					}
 				}
 			}
 
