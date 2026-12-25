@@ -5,6 +5,7 @@ import { transaction as objectionTransaction } from 'objection';
 import { Tenant } from './tenant.model';
 import { SubscriptionPlan } from '../subscription-plan/subscription-plan.model';
 import { TenantSubscriptionHistory } from '../tenant-subscription-payment/tenant-subscription-history.model';
+import { TenantTerminalService } from '../tenant-terminal/tenant-terminal.service';
 import { applyPagination, PagedResult } from '@/common/helpers/pagination.helper';
 import { DashboardQueryDTO } from '@/common/dto/dashboard-query.dto';
 import { normalizeTimezone } from '@/common/helpers/timezone.helper';
@@ -13,7 +14,10 @@ import { decryptSecret } from '@/common/crypto/aes.util';
 
 @Injectable()
 export class TenantService {
-	constructor(private readonly mailer: MailerService) {}
+	constructor(
+		private readonly mailer: MailerService,
+		private readonly tenantTerminals: TenantTerminalService,
+	) {}
 	async listDashboard(
 		filters: DashboardQueryDTO & { owner_uuid?: string; include_owner?: boolean },
 	): Promise<PagedResult<Tenant>> {
@@ -154,7 +158,17 @@ export class TenantService {
 			...data,
 		};
 		payload.timezone = normalizeTimezone(payload.timezone);
-		return Tenant.query().insertAndFetch(payload) as unknown as Tenant;
+		const created = (await Tenant.query().insertAndFetch(payload)) as unknown as Tenant;
+
+		// Seed Terminal #1 so the cashier flow is usable on day one. Keeps the
+		// super-admin create path symmetric with self-registration.
+		await this.tenantTerminals.create({
+			tenant_uuid: created.uuid,
+			terminal_number: 1,
+			created_by: data.created_by,
+		} as any);
+
+		return created;
 	}
 
 	async update(uuid: string, data: Partial<Tenant> & { updated_by: string }): Promise<Tenant | undefined> {

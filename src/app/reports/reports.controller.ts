@@ -4,9 +4,10 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { ApiResponseHelper } from '@/common/helpers/response.helper';
 import { CurrentUser } from '@/common/decorators/current-user.decorator';
+import { DEFAULT_TENANT_TIMEZONE } from '@/common/helpers/timezone.helper';
 import { OwnerService } from '../owner/owner.service';
 import { ReportsService } from './reports.service';
-import { ReportsQueryDTO, ReportsYearQueryDTO } from './dto/reports-query.dto';
+import { ReportsQueryDTO, ReportsYearQueryDTO, XReadingQueryDTO } from './dto/reports-query.dto';
 
 @ApiTags('Reports')
 @ApiBearerAuth('access-token')
@@ -68,12 +69,49 @@ export class ReportsController {
 		} catch (e: any) { return ApiResponseHelper.sendResponse(res, null, e?.message, e?.status ?? 500); }
 	}
 
+	// Today's business date in the tenant's TZ (Asia/Manila), YYYY-MM-DD.
+	// Lives on the controller because the service shouldn't be guessing dates
+	// on its own — the caller passes in a concrete business_date.
+	private todayISO(): string {
+		const parts = new Intl.DateTimeFormat('en-GB', {
+			timeZone: DEFAULT_TENANT_TIMEZONE,
+			year: 'numeric', month: '2-digit', day: '2-digit',
+		}).formatToParts(new Date());
+		const p: Record<string, string> = {};
+		for (const x of parts) p[x.type] = x.value;
+		return `${p.year}-${p.month}-${p.day}`;
+	}
+
+	@Get('/x-reading')
+	@ApiOperation({ summary: 'Reports - X/Z Reading: per-terminal, per-cashier shift snapshot for a single business date. Backs both X (mid-shift) and Z (end-of-shift) — same payload.' })
+	async xReading(@Res() res: Response, @Query() q: XReadingQueryDTO, @CurrentUser() current: any) {
+		try {
+			const t = await this.scope(current, q.tenant_uuid);
+			const business_date = q.business_date ?? this.todayISO();
+
+			// Cashier resolution:
+			//   - cashier_uuid present: resolve against users table and filter by
+			//     their stamped display name.
+			//   - cashier_uuid absent: aggregate across every cashier on the
+			//     (terminal × business_date) scope. Tenant scope still enforced
+			//     by the JWT; within a tenant, X/Z are operational views and
+			//     the filter is an optional narrowing.
+			const cashier_uuid: string | null = q.cashier_uuid ?? null;
+			const cashier_created_by: string | null = null;
+
+			return ApiResponseHelper.sendResponse(
+				res,
+				await this.service.xReading(t, q.terminal_uuid, business_date, cashier_created_by, cashier_uuid),
+			);
+		} catch (e: any) { return ApiResponseHelper.sendResponse(res, null, e?.message, e?.status ?? 500); }
+	}
+
 	@Get('/cashier-sales')
-	@ApiOperation({ summary: 'Reports - Sales grouped by cashier (created_by). Optional created_by filter.' })
+	@ApiOperation({ summary: 'Reports - Sales grouped by cashier (created_by). Optional created_by and terminal_uuid filters.' })
 	async cashierSales(@Res() res: Response, @Query() q: ReportsQueryDTO, @CurrentUser() current: any) {
 		try {
 			const t = await this.scope(current, q.tenant_uuid);
-			return ApiResponseHelper.sendResponse(res, await this.service.cashierSales(t, q.date_from, q.date_to, q.created_by));
+			return ApiResponseHelper.sendResponse(res, await this.service.cashierSales(t, q.date_from, q.date_to, q.created_by, q.terminal_uuid));
 		} catch (e: any) { return ApiResponseHelper.sendResponse(res, null, e?.message, e?.status ?? 500); }
 	}
 

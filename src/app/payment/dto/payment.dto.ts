@@ -111,6 +111,11 @@ export class CreatePaymentDTO {
 	@Type(() => CreatePaymentItemRowDTO)
 	items!: CreatePaymentItemRowDTO[];
 
+	@ApiProperty({ required: false, format: 'uuid', description: 'Terminal the cashier is operating as. Validated to belong to the same tenant and be active.' })
+	@IsOptional()
+	@IsUUID()
+	terminal_uuid?: string;
+
 	@ApiProperty({ required: false, format: 'uuid', description: 'Payment-level discount override. Distributes proportionally across items.' })
 	@IsOptional()
 	@IsUUID()

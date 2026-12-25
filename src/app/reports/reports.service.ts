@@ -4,6 +4,9 @@ import { PaymentItem } from '../payment/payment-item.model';
 import { PatientCase } from '../patient-case/patient-case.model';
 import { LabReport } from '../lab-report/lab-report.model';
 import { Expense } from '../expense/expense.model';
+import { User } from '../user/user.model';
+import { TenantTerminal } from '../tenant-terminal/tenant-terminal.model';
+import { DEFAULT_TENANT_TIMEZONE } from '@/common/helpers/timezone.helper';
 
 /**
  * Report aggregations. Every method takes tenant_uuid + a date range (or
@@ -224,13 +227,15 @@ export class ReportsService {
 
 	// ─────────────────────────── CASHIER SALES ────────────────────────────
 	// Sales grouped by cashier (payments.created_by). Great for shift close.
-	async cashierSales(tenant_uuid: string, date_from?: string, date_to?: string, created_by?: string) {
+	// Optional `terminal_uuid` narrows to a single station without changing
+	// the grouping — the report stays cashier-first; no extra output column.
+	async cashierSales(tenant_uuid: string, date_from?: string, date_to?: string, created_by?: string, terminal_uuid?: string) {
 		const knex = Payment.knex();
 		const to = this.eod(date_to);
 		const q = knex('payments')
 			.where({ tenant_uuid, status: 'completed' })
 			.whereNotIn('payment_method', ARRANGEMENT_PAYMENT_METHODS as unknown as string[])
-			.modify(qb => { if (date_from) qb.where('payment_date', '>=', date_from); if (to) qb.where('payment_date', '<=', to); if (created_by) qb.where('created_by', created_by); })
+			.modify(qb => { if (date_from) qb.where('payment_date', '>=', date_from); if (to) qb.where('payment_date', '<=', to); if (created_by) qb.where('created_by', created_by); if (terminal_uuid) qb.where('terminal_uuid', terminal_uuid); })
 			.select('created_by')
 			.sum({ revenue: 'total' })
 			.sum({ discounts: 'discount_amount' })
@@ -781,5 +786,133 @@ export class ReportsService {
 			avg_hours: Number(r.avg_hours ?? 0),
 			count: Number(r.count ?? 0),
 		}));
+	}
+
+	// ────────────────────────── X / Z READING ────────────────────────────
+	// Single shift snapshot on one terminal, for one cashier, on one business
+	// date. Backs both X-Reading (mid-shift) and Z-Reading (end-of-shift) —
+	// identical payload; the frontend layers the "shift closed" bit on top.
+	//
+	// Cashier identity resolution is best-effort: payments.created_by stores
+	// the user's display name (not a uuid — see PaymentController.create).
+	// When a cashier_uuid is supplied we resolve it to users.name/username
+	// via the users table and filter payments on that string. When the caller
+	// is a plain user with no cashier_uuid, we fall back to their JWT display
+	// name (same string that would have been stamped on their own payments).
+	async xReading(
+		tenant_uuid: string,
+		terminal_uuid: string,
+		business_date: string,
+		cashier_created_by: string | null,
+		cashier_uuid: string | null,
+	) {
+		const knex = Payment.knex();
+		const dayStart = `${business_date} 00:00:00`;
+		const dayEnd   = `${business_date} 23:59:59`;
+
+		// Terminal header. If the terminal doesn't exist / isn't in this
+		// tenant, we return terminal: null so the frontend can surface the
+		// mismatch rather than render a half-populated header.
+		const terminalRow = await TenantTerminal.query()
+			.findOne({ uuid: terminal_uuid, tenant_uuid });
+
+		// Cashier header. Resolve by uuid when we were given one; otherwise
+		// fall back to the JWT-derived display name.
+		let cashierName: string | null = cashier_created_by;
+		let cashierUuid: string | null = cashier_uuid;
+		if (cashier_uuid) {
+			const u = await User.query().findOne({ uuid: cashier_uuid, tenant_uuid });
+			if (u) {
+				cashierName = (u as any).name || (u as any).username || null;
+			}
+		}
+
+		// Shared where-clause for this shift's slice of the payments table.
+		// Not a `.modify(...)` chain because we need it in 4+ subqueries.
+		const applyShift = (qb: any) => {
+			qb.where('tenant_uuid', tenant_uuid)
+				.where('terminal_uuid', terminal_uuid)
+				.where('payment_date', '>=', dayStart)
+				.where('payment_date', '<=', dayEnd);
+			if (cashierName) qb.where('created_by', cashierName);
+		};
+
+		// Completed roll-ups — subtotal, discount, gross, cash vs non-cash,
+		// txn count, first/last timestamps. Single round-trip via knex.raw.
+		const completedRow: any = await knex('payments')
+			.where({ status: 'completed' })
+			.modify(applyShift)
+			.select(knex.raw(`
+				COALESCE(SUM(subtotal),0)        as subtotal_total,
+				COALESCE(SUM(discount_amount),0) as discount_total,
+				COALESCE(SUM(total),0)           as gross_total,
+				COALESCE(SUM(CASE WHEN payment_method = 'cash' THEN total ELSE 0 END),0)  as cash_total,
+				COALESCE(SUM(CASE WHEN payment_method <> 'cash' THEN total ELSE 0 END),0) as non_cash_total,
+				COUNT(*)                         as txn_count,
+				MIN(payment_date)                as first_payment_at,
+				MAX(payment_date)                as last_payment_at
+			`))
+			.first();
+
+		// Void totals — separate query so they're not conflated with completed.
+		const voidRow: any = await knex('payments')
+			.where({ status: 'voided' })
+			.modify(applyShift)
+			.select(knex.raw(`
+				COALESCE(SUM(total),0) as void_total,
+				COUNT(*)               as void_count
+			`))
+			.first();
+
+		// Method breakdown — completed only.
+		const byMethodRows: any[] = await knex('payments')
+			.where({ status: 'completed' })
+			.modify(applyShift)
+			.select('payment_method')
+			.sum({ amount: 'total' })
+			.count({ count: '*' })
+			.groupBy('payment_method')
+			.orderByRaw(`SUM(total) DESC`);
+
+		// Serialize first/last payment timestamps. ApiResponseHelper formats
+		// Date instances to a Manila string, but knex.raw returns them as
+		// Date already — fine either way; we toISOString if the DB returned
+		// a Date, and pass through otherwise.
+		const toIso = (v: any): string | null => {
+			if (v == null) return null;
+			if (v instanceof Date) return v.toISOString();
+			return String(v);
+		};
+
+		return {
+			terminal: terminalRow
+				? {
+					uuid: (terminalRow as any).uuid,
+					terminal_number: Number((terminalRow as any).terminal_number ?? 0),
+					printer_name: (terminalRow as any).printer_name ?? null,
+				}
+				: null,
+			cashier: {
+				uuid: cashierUuid,
+				name: cashierName,
+			},
+			business_date,
+			timezone: DEFAULT_TENANT_TIMEZONE,
+			first_payment_at: toIso(completedRow?.first_payment_at),
+			last_payment_at:  toIso(completedRow?.last_payment_at),
+			txn_count:        Number(completedRow?.txn_count ?? 0),
+			void_count:       Number(voidRow?.void_count ?? 0),
+			by_method: byMethodRows.map((r: any) => ({
+				payment_method: r.payment_method,
+				count:          Number(r.count ?? 0),
+				amount:         Number(r.amount ?? 0),
+			})),
+			subtotal_total: Number(completedRow?.subtotal_total ?? 0),
+			discount_total: Number(completedRow?.discount_total ?? 0),
+			gross_total:    Number(completedRow?.gross_total ?? 0),
+			cash_total:     Number(completedRow?.cash_total ?? 0),
+			non_cash_total: Number(completedRow?.non_cash_total ?? 0),
+			void_total:     Number(voidRow?.void_total ?? 0),
+		};
 	}
 }
