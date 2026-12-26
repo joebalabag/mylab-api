@@ -92,11 +92,14 @@ export class ReportsController {
 			// Cashier resolution:
 			//   - cashier_uuid present: resolve against users table and filter by
 			//     their stamped display name.
-			//   - cashier_uuid absent: aggregate across every cashier on the
-			//     (terminal × business_date) scope. Tenant scope still enforced
-			//     by the JWT; within a tenant, X/Z are operational views and
-			//     the filter is an optional narrowing.
-			const cashier_uuid: string | null = q.cashier_uuid ?? null;
+			//   - user token with no cashier_uuid: lock to the signed-in user —
+			//     cashiers never see peers' shift totals in their own X/Z.
+			//   - admin/owner with no cashier_uuid: aggregate across every
+			//     cashier on the (terminal × business_date) scope.
+			let cashier_uuid: string | null = q.cashier_uuid ?? null;
+			if (!cashier_uuid && current?.type === 'user' && current.uuid) {
+				cashier_uuid = current.uuid;
+			}
 			const cashier_created_by: string | null = null;
 
 			return ApiResponseHelper.sendResponse(
