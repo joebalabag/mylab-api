@@ -37,6 +37,7 @@ export class Payment extends AuditedModel {
 
 	uuid!: string;
 	tenant_uuid!: string;
+	terminal_uuid?: string | null;
 	patient_case_uuid!: string;
 	patient_uuid!: string;
 

@@ -144,7 +144,10 @@ export class SyncDispatcherService {
 			// Over-payment / already-paid / etc. surface as conflict, not error —
 			// the sync UI can offer to open the record for manual review.
 			const msg = String(err?.message || 'payment create failed');
-			const isConflict = /already paid|over|tenant|finalized/i.test(msg);
+			// "terminal" covers Terminal not found / not active / belongs to a
+			// different tenant — these are resolvable by the sync UI (switch
+			// terminal, reactivate, etc.), not a fatal outbox error.
+			const isConflict = /already paid|over|tenant|finalized|terminal/i.test(msg);
 			return { status: (isConflict ? 'conflict' : 'error') as 'conflict' | 'error', error: msg };
 		}
 	}

@@ -61,6 +61,7 @@ export class SetupReadinessService {
 			userCount, doctorCount,
 			groupCount, categoryCount, testItemCount,
 			discountCount, packageCount,
+			activeTerminalCount, configuredTerminalCount,
 		] = await Promise.all([
 			countOf('users'),
 			countOf('doctors'),
@@ -69,6 +70,14 @@ export class SetupReadinessService {
 			countOf('test_items'),
 			countOf('discounts'),
 			countOf('item_packages'),
+			countOf('tenant_terminals', (qb) => qb.where({ status: 'active' })),
+			// "Printer configured" = either a named printer OR auto-print is on.
+			// Either signals the operator has made a deliberate choice for the
+			// station, which is all we need the readiness step to confirm.
+			countOf('tenant_terminals', (qb) =>
+				qb.where({ status: 'active' })
+					.andWhere((w) => w.whereNotNull('printer_name').orWhere({ auto_print_receipt: true })),
+			),
 		]);
 
 		const steps: ReadinessStep[] = [
@@ -109,6 +118,22 @@ export class SetupReadinessService {
 				done: doctorCount >= 1,
 				count: doctorCount,
 				detail: `${doctorCount} doctor(s)`,
+			},
+			{
+				key: 'terminals', label: 'Add your terminals',
+				description: 'Each cashier station is a terminal. Payments and receipts are stamped with the terminal that took them.',
+				route: '/settings/tenant?tab=terminals', category: 'setup', required: true,
+				done: activeTerminalCount >= 1,
+				count: activeTerminalCount,
+				detail: activeTerminalCount ? `${activeTerminalCount} terminal(s)` : 'No active terminals',
+			},
+			{
+				key: 'terminal_printer', label: 'Configure terminal printer',
+				description: 'Pick a receipt printer (or enable auto-print) for at least one terminal so the cashier can finish payments silently.',
+				route: '/settings/terminals', category: 'setup', required: false,
+				done: configuredTerminalCount >= 1,
+				count: configuredTerminalCount,
+				detail: configuredTerminalCount ? `${configuredTerminalCount} terminal(s) configured` : 'Optional',
 			},
 
 			// ─── Catalog ───────────────────────────────────────────────────

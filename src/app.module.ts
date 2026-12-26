@@ -28,6 +28,7 @@ import { PaymentModule } from './app/payment/payment.module';
 import { SubscriptionPlanModule } from './app/subscription-plan/subscription-plan.module';
 import { TenantSubscriptionPaymentModule } from './app/tenant-subscription-payment/tenant-subscription-payment.module';
 import { TenantSubscriptionHistoryModule } from './app/tenant-subscription-history/tenant-subscription-history.module';
+import { TenantTerminalModule } from './app/tenant-terminal/tenant-terminal.module';
 import { ExpenseModule } from './app/expense/expense.module';
 import { AccessTemplateModule } from './app/access-template/access-template.module';
 import { UserAccessModule } from './app/user-access/user-access.module';
@@ -80,6 +81,7 @@ import { AuditContextInterceptor } from './app/audit-log/audit-context.intercept
 		SubscriptionPlanModule,
 		TenantSubscriptionPaymentModule,
 		TenantSubscriptionHistoryModule,
+		TenantTerminalModule,
 		ExpenseModule,
 		AccessTemplateModule,
 		UserAccessModule,

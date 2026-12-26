@@ -128,7 +128,7 @@ Two authenticated consoles + a public surface:
   (self-scoped), `/subscription-plan/*` (view + own subscription),
   `/tenant-subscription-payment/*`, `/reports/*`, `/analytics/*`,
   `/access-template/*`, `/user-access/*`, `/setup-readiness/*`,
-  `/ai-extraction/*`.
+  `/tenant-terminal/*`, `/ai-extraction/*`.
 - **Super admin (platform)** — `POST /auth/admin/login` → JWT. Adds
   `/admin/*`, cross-tenant `/tenant/*` mutations,
   `/subscription-plan/*` (write), and the approve/reject actions on
@@ -225,7 +225,22 @@ follows the same `module + controller + service + dto` shape.
   image upload
 - **payment** — Cashier collection (cash, e-wallet, bank transfer, A/R,
   insurance, paid outside, charity, other); arrangements resolution;
-  unpaid-case + unpaid-item lookups
+  unpaid-case + unpaid-item lookups. Payments carry an optional
+  `terminal_uuid` stamp (validated same-tenant + `status='active'` at
+  create time) so Cashier Sales / X-Reading / Z-Reading can bucket by
+  station.
+- **tenant-terminal** — Per-tenant cashier terminals: `GET
+  /tenant-terminal/dashboard` (admin filters by `tenant_uuid`, user is
+  auto-scoped), `GET /view/:uuid`, `POST /create`, `PATCH /update/:uuid`,
+  `PATCH /set-status/:uuid`, `DELETE /delete/:uuid`. Each row carries
+  per-station printer config (`printer_name`, `printer_type`,
+  `printer_connection`, `printer_ip`, `printer_port`, `receipt_copies`,
+  `auto_print_receipt`, `open_cash_drawer`). Unique
+  `(tenant_uuid, terminal_number)`; `status='active' | 'inactive'`. Every
+  new tenant (self-serve registration + admin-create) auto-gets Terminal
+  #1; the seed migration backfills it for pre-existing tenants. The
+  cross-tenant admin filter is backend-only — no super-admin UI for
+  managing other tenants' terminals yet.
 - **discount** — Global discount rules (fixed / percent)
 - **expense** — Lab operating expenses with void trail
 - **ai-extraction** — Payment-slip OCR preview (Tesseract in-process),
@@ -234,10 +249,20 @@ follows the same `module + controller + service + dto` shape.
 - **analytics** — Dashboard widgets (revenue summary, revenue trend,
   method breakdown, receivables aging, throughput, top items,
   profitability)
-- **reports** — 12 report endpoints backing the frontend's Reports
+- **reports** — 16 report endpoints backing the frontend's Reports
   screens (summary, monthly-sales, monthly-tests, daily-sales,
   daily-tests, daily-detailed-sales, cashier-sales, voids, discounts,
-  expenses, payment-summary, test-analytics {volume, categories, TAT})
+  expenses, payment-summary, arrangements, test-analytics {volume,
+  categories, TAT}, x-reading). `GET /reports/x-reading` returns a per-terminal /
+  per-cashier shift snapshot for one `business_date` (defaults to
+  today in Asia/Manila) and backs both the X-Reading (mid-shift) and
+  Z-Reading (end-of-shift) frontend views. Required:
+  `terminal_uuid`. Cashier scoping: `cashier_uuid` filters to one
+  cashier; `user`-type tokens with no `cashier_uuid` are locked to the
+  signed-in user (cashiers never see peers' totals in their own X/Z);
+  `admin`/`owner` tokens with no `cashier_uuid` aggregate across every
+  cashier on the terminal. `GET /reports/cashier-sales` also gained
+  an optional `terminal_uuid` filter.
 - **setup-readiness** — Onboarding checklist (`GET /setup-readiness/status`)
 - **mail-test** — Dev-only SMTP debug endpoint
 

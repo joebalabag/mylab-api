@@ -348,6 +348,12 @@ pm2 reload mylab-api                # zero-downtime in cluster mode; restart in 
 #   pm2 restart mylab-api --update-env
 ```
 
+The 2026-12-26 migration set (tenant terminals + X/Z reading) is picked
+up by the same `migrate-latest:production` step — no manual action. In
+particular, `20261226000300_seed_tenant_terminals_existing.ts` auto-
+provisions Terminal #1 for every existing tenant on first run so the
+cashier flow keeps working post-upgrade. No new env vars.
+
 Staging (same shape, different scripts + name):
 
 ```bash

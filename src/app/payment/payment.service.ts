@@ -5,6 +5,7 @@ import { PatientCase } from '../patient-case/patient-case.model';
 import { PatientRequisition } from '../patient-requisition/patient-requisition.model';
 import { PatientRequisitionItem } from '../patient-requisition/patient-requisition-item.model';
 import { Discount } from '../discount/discount.model';
+import { TenantTerminalService } from '../tenant-terminal/tenant-terminal.service';
 import {
 	Payment,
 	ARRANGEMENT_PAYMENT_METHODS,
@@ -35,6 +36,8 @@ export interface PaymentWithContext extends Payment {
 
 @Injectable()
 export class PaymentService {
+	constructor(private readonly tenantTerminals: TenantTerminalService) {}
+
 	async listDashboard(filters: PaymentDashboardQueryDTO): Promise<PagedResult<PaymentWithContext>> {
 		const query = Payment.query()
 			.alias('p')
@@ -216,6 +219,19 @@ export class PaymentService {
 	async createPayment(
 		data: CreatePaymentDTO & { tenant_uuid: string; created_by: string },
 	): Promise<PaymentWithContext> {
+		// Terminal gate (optional) — fail fast before we open the transaction so
+		// a bad terminal_uuid doesn't block rows.
+		if (data.terminal_uuid) {
+			const terminal = await this.tenantTerminals.findByUuid(data.terminal_uuid);
+			if (!terminal) throw new BadRequestException('Terminal not found.');
+			if (terminal.tenant_uuid !== data.tenant_uuid) {
+				throw new BadRequestException('Terminal belongs to a different tenant.');
+			}
+			if (terminal.status !== 'active') {
+				throw new BadRequestException('Terminal is not active.');
+			}
+		}
+
 		const knex = Payment.knex();
 		// Return the uuid from inside the transaction; do the join-loaded
 		// re-fetch AFTER commit so findByUuid (uses a separate connection)
@@ -358,6 +374,7 @@ export class PaymentService {
 				// fires for online creates.
 				...((data as any).uuid ? { uuid: (data as any).uuid } : {}),
 				tenant_uuid: data.tenant_uuid,
+				terminal_uuid: data.terminal_uuid ?? null,
 				patient_case_uuid: data.patient_case_uuid,
 				patient_uuid: kase.patient_uuid,
 				payment_number,

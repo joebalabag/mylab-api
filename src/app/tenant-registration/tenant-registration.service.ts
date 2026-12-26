@@ -9,6 +9,7 @@ import { AccessTemplate } from '../access-template/access-template.model';
 import { SubscriptionPlan } from '../subscription-plan/subscription-plan.model';
 import { Tenant } from '../tenant/tenant.model';
 import { TenantSubscriptionHistory } from '../tenant-subscription-payment/tenant-subscription-history.model';
+import { TenantTerminalService } from '../tenant-terminal/tenant-terminal.service';
 import { User } from '../user/user.model';
 import { UserAccess } from '../user-access/user-access.model';
 import { PendingTenantRegistration } from './pending-tenant-registration.model';
@@ -27,6 +28,7 @@ export class TenantRegistrationService {
 	constructor(
 		private readonly mailer: MailerService,
 		private readonly config: ConfigService,
+		private readonly tenantTerminals: TenantTerminalService,
 	) {}
 
 	async register(payload: RegisterTenantDTO): Promise<{ contact_email: string; expires_at: Date }> {
@@ -233,6 +235,16 @@ export class TenantRegistrationService {
 
 			return { tenant, user };
 		});
+
+		// Seed Terminal #1 so the cashier flow is usable on day one. Outside the
+		// tenant transaction because the terminal service owns its own query
+		// pipeline (audit, uniqueness check); if it fails, the tenant still
+		// exists and an admin can add a terminal manually from Company Settings.
+		await this.tenantTerminals.create({
+			tenant_uuid: tenant.uuid,
+			terminal_number: 1,
+			created_by: 'system:registration',
+		} as any);
 
 		await this.sendWelcomeEmail(
 			user.email || pending.email_address,
