@@ -12,3 +12,5 @@ public/uploads/
 .claude/
 # Tesseract English trained data — auto-downloaded on first OCR call.
 eng.traineddata
+# Local dev scratch markers
+startup_check.txt
