@@ -112,6 +112,47 @@ Notes:
 - Dry-run prints BEFORE counts only; `--commit` additionally prints deleted
   counts and AFTER counts.
 
+## Schema migrations with embedded backfills
+
+Knex schema migrations under `migrations/` normally only shape the DDL,
+but a handful also carry a one-off data backfill in the same `up()`. They
+run through `npm run migrate-latest*` like every other migration — no
+`--commit` flag, no `scripts/` invocation.
+
+### Multi-terminal / X-Z reading (2026-12-26)
+
+- `20261226000100_create_tenant_terminals.ts` — creates
+  `tenant_terminals` (per-tenant cashier stations with printer config).
+  Unique `(tenant_uuid, terminal_number)`, index on
+  `(tenant_uuid, status)`, FK `tenant_uuid → tenants ON DELETE CASCADE`.
+- `20261226000200_payments_terminal_uuid.ts` — adds
+  `payments.terminal_uuid` (nullable FK → `tenant_terminals.uuid`
+  `ON DELETE RESTRICT`, indexed). Historical payments stay `NULL`.
+- `20261226000300_seed_tenant_terminals_existing.ts` — backfills
+  Terminal #1 for every tenant that has zero rows in
+  `tenant_terminals`. Idempotent (skips tenants that already have a
+  terminal). Seeded rows are stamped `created_by='system:seed-2026-12-26'`
+  so `down()` removes only seeded rows and never operator-edited ones.
+- `20261226000400_grant_terminal_settings_access.ts` — seeds three
+  access-template rows: nav 20 `terminal settings · all-access`,
+  nav 18 `store settings · general`, nav 19 `store settings · terminals`.
+  Grants nav 20 to existing `admin` + `manager` users (cashier role is
+  denied by spec); grants nav 18 + 19 to anyone who already holds the
+  legacy `store settings` all-access row (nav 17). Idempotent on both
+  template upsert and user-access grant. Rollback is keyed on the
+  migration's `created_by` tag so manual grants aren't affected.
+- `20261226000500_grant_xz_reading_access.ts` — seeds two access-template
+  rows: nav 414 `reports · x-reading` and nav 415 `reports · z-reading`.
+  Grants both to every existing user who already holds Dashboard access
+  (nav 300) — same "trusted with reports" cohort used by prior report
+  backfills. Cashiers without Dashboard can still be granted individually
+  from User Access.
+
+New tenants created after this landing auto-get Terminal #1 at
+registration time (`TenantRegistrationService.verify`) and at admin-create
+(`TenantService.create`), so the seed migration only matters on
+first-time upgrade of an existing deployment.
+
 ## Writing a new data script
 
 Template to follow:
